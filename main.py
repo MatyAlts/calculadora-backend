@@ -1,5 +1,6 @@
 #Prueba despliegue
 #Prueba 2 de despliegue
+#prueba despliegue grupo 11
 """
 API de calculadora — FastAPI, sin base de datos, sin estado.
 
@@ -199,21 +200,45 @@ app.add_middleware(
 # rechaza solo todo lo que no encaje, con un 422 y un mensaje explicando que
 # campo esta mal.
 
-Operacion = Literal["suma", "resta", "multiplicacion", "division"]
+Operacion = Literal["suma", "resta", "multiplicacion", "division", "modulo", "potencia", "porcentaje", "logaritmo", "raiz"]
 
 # Tabla unica: cada operacion sabe su simbolo y como se calcula.
 # Un solo lugar para agregar una operacion nueva -> un solo lugar donde
-# equivocarse. Si manana querés potencia, agregas UNA linea aca.
+# equivocarse. Si manana querés raiz, agregas UNA linea aca.
 # El tipo de cada lambda es Callable[[float, float], float]: "funcion que toma
 # dos floats y devuelve un float". OJO: `callable` en minuscula es OTRA cosa —
 # es la funcion built-in que pregunta si algo se puede llamar. Usarla como
 # anotacion no rompe en runtime (Python no chequea tipos), pero mypy la rechaza
 # y quien lea el codigo se confunde.
+def raiz_general(a: float, b: float) -> float:
+    """
+    Raiz b-esima de a. a es el radicando, b el indice.
+
+    Se calcula como a ** (1 / b), pero con un atajo para el radicando
+    negativo: Python devuelve un numero COMPLEJO para la potencia de un
+    negativo, y los complejos no existen en JSON. Para un indice entero
+    impar la raiz real existe: -27 ** (1/3) = -3. La extraemos calculando
+    con el valor absoluto y negando el resultado.
+    """
+    if a < 0:
+        return -abs(a) ** (1 / b)
+    return a ** (1 / b)
+
+
 OPERACIONES: dict[str, tuple[str, Callable[[float, float], float]]] = {
     "suma": ("+", lambda a, b: a + b),
     "resta": ("-", lambda a, b: a - b),
     "multiplicacion": ("*", lambda a, b: a * b),
     "division": ("/", lambda a, b: a / b),
+    "modulo": ("%", lambda a, b: a % b),
+    # a elevado a la b. Como el resto de la tabla, toma dos operandos.
+    "potencia": ("**", lambda a, b: a**b),
+    # a por ciento de b. Ej: 20 % de 50 = 10.
+    "porcentaje": ("%", lambda a, b: a * b / 100),
+    # logaritmo en base arbitraria. Toma base (a) y argumento (b).
+    "logaritmo": ("log", lambda base, x: math.log(x, base)),
+    # raiz b-esima de a. a es el radicando, b el indice.
+    "raiz": ("√", raiz_general),
 }
 
 
@@ -259,6 +284,29 @@ class OperacionResponse(BaseModel):
     operacion: str
     simbolo: str
     resultado: float
+    expresion: str
+
+
+class FactorialRequest(BaseModel):
+    """Entrada del factorial. Se tipa como float para detectar decimales."""
+
+    n: float = Field(..., description="Numero del que calcular el factorial")
+
+    @field_validator("n")
+    @classmethod
+    def debe_ser_finito(cls, valor: float) -> float:
+        if not math.isfinite(valor):
+            raise ValueError("debe ser un numero finito (ni infinito ni NaN)")
+        return valor
+
+
+class FactorialResponse(BaseModel):
+    """Respuesta del factorial."""
+
+    n: int
+    operacion: str
+    simbolo: str
+    resultado: int
     expresion: str
 
 
@@ -309,14 +357,77 @@ def calcular(datos: OperacionRequest) -> OperacionResponse:
     """
     simbolo, calcular_fn = OPERACIONES[datos.operacion]
 
-    # Regla de negocio 1: division por cero. Pydantic no puede validarla sola
-    # porque depende de la COMBINACION de dos campos, no de uno solo.
-    if datos.operacion == "division" and datos.b == 0:
+    # Regla de negocio 1: division y modulo por cero. Pydantic no puede
+    # validarla sola porque depende de la COMBINACION de dos campos, no de uno.
+    if datos.operacion in ("division", "modulo") and datos.b == 0:
         # 400 = "vos me mandaste algo que no puedo procesar".
         # No es un 500: el servidor esta perfecto, el pedido es el invalido.
         raise HTTPException(status_code=400, detail="No se puede dividir por cero.")
 
-    resultado = calcular_fn(datos.a, datos.b)
+    # Regla de negocio 1b: casos donde la potencia no tiene resultado real.
+    # En Python, 0 ** negativo lanza ZeroDivisionError, y una base negativa con
+    # exponente fraccionario devuelve un numero COMPLEJO, que no existe en JSON.
+    # Las dos cosas dependen de la combinacion de a y b, asi que se validan aca.
+    if datos.operacion == "potencia":
+        if datos.a == 0 and datos.b < 0:
+            raise HTTPException(
+                status_code=400, detail="No se puede elevar cero a un exponente negativo."
+            )
+        if datos.a < 0 and not datos.b.is_integer():
+            raise HTTPException(
+                status_code=400,
+                detail="No se puede elevar un numero negativo a un exponente fraccionario.",
+            )
+
+    # Regla de negocio 2: el logaritmo tiene restricciones de dominio.
+    # La base debe ser > 0 y ≠ 1, el argumento debe ser > 0.
+    # math.log no levanta excepción limpia para estos casos,
+    # así que validamos antes de llamar a la función.
+    if datos.operacion == "logaritmo":
+        if datos.a <= 0 or datos.a == 1:
+            raise HTTPException(
+                status_code=400,
+                detail="La base debe ser mayor a 0 y distinta de 1.",
+            )
+        if datos.b <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="El argumento debe ser mayor a 0.",
+            )
+
+    # Regla de negocio 3: la raiz. a es el radicando, b el indice, y el
+    # resultado es a ** (1/b). Tres casos sin resultado real o imposibles:
+    #   - indice 0: 1/0 no existe (division por cero encubierta).
+    #   - radicando 0 con indice negativo: 0 elevado a negativo da ZeroDivisionError.
+    #   - radicando negativo con indice par o fraccionario: el resultado es un
+    #     numero COMPLEJO, que no existe en JSON. Solo el indice entero impar
+    #     tiene raiz real (y ese caso lo resuelve raiz_general).
+    if datos.operacion == "raiz":
+        if datos.b == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="El indice de la raiz no puede ser 0.",
+            )
+        if datos.a == 0 and datos.b < 0:
+            raise HTTPException(
+                status_code=400,
+                detail="No se puede calcular la raiz de 0 con un indice negativo.",
+            )
+        if datos.a < 0 and not (datos.b.is_integer() and int(datos.b) % 2 == 1):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "La raiz de un numero negativo solo existe si el indice "
+                    "es un entero impar."
+                ),
+            )
+
+    # Ojo: a diferencia de `*`, `**` entre floats LANZA OverflowError en vez de
+    # devolver infinito. Lo traducimos al mismo 400 de la regla 2.
+    try:
+        resultado = calcular_fn(datos.a, datos.b)
+    except OverflowError:
+        resultado = math.inf
 
     # Regla de negocio 2: el resultado tiene que entrar en un float.
     # Los dos operandos pueden ser finitos y perfectamente validos, y aun asi
@@ -361,6 +472,64 @@ def calcular(datos: OperacionRequest) -> OperacionResponse:
         b=datos.b,
         operacion=datos.operacion,
         simbolo=simbolo,
+        resultado=resultado,
+        expresion=expresion,
+    )
+
+
+@app.post("/api/factorial", response_model=FactorialResponse, tags=["calculadora"])
+def factorial(datos: FactorialRequest) -> FactorialResponse:
+    """
+    Factorial de un entero 0 <= n <= 170.
+
+    Es unaria, por eso NO usa OperacionRequest (que exige a y b) ni la tabla
+    OPERACIONES (binaria). Endpoint propio, mismas reglas de error: 400 para
+    negocio, 422 de Pydantic para tipos.
+    """
+    # n llega como float para poder rechazar decimales con mensaje claro.
+    if not float(datos.n).is_integer():
+        raise HTTPException(
+            status_code=400,
+            detail="El factorial solo esta definido para numeros enteros.",
+        )
+
+    n_int = int(datos.n)
+
+    if n_int < 0:
+        raise HTTPException(
+            status_code=400,
+            detail="El factorial no esta definido para numeros negativos.",
+        )
+
+    # 170! ~= 7e306 entra en float/JSON; 171! desborda a infinito (no existe
+    # en JSON) y numeros mas grandes son un vector de DoS por entero gigante.
+    if n_int > 170:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "El resultado quedo fuera del rango que puede representar la "
+                "computadora (mas o menos 1.8e308). Probá con numeros mas chicos."
+            ),
+        )
+
+    resultado = math.factorial(n_int)
+    expresion = f"{n_int}! = {resultado}"
+
+    # La tabla historial exige a y b NOT NULL: b=0 es dummy documentado para
+    # no migrar el esquema. El guardado nunca puede tumbar la cuenta.
+    db.guardar(
+        a=float(n_int),
+        b=0,
+        operacion="factorial",
+        simbolo="!",
+        resultado=float(resultado),
+        expresion=expresion,
+    )
+
+    return FactorialResponse(
+        n=n_int,
+        operacion="factorial",
+        simbolo="!",
         resultado=resultado,
         expresion=expresion,
     )
